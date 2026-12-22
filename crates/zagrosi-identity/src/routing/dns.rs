@@ -21,8 +21,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use hickory_resolver::config::{NameServerConfigGroup, ResolverConfig, ResolverOpts};
-use hickory_resolver::name_server::TokioConnectionProvider;
+use hickory_resolver::config::{NameServerConfig, ResolverConfig, ResolverOpts};
+use hickory_resolver::net::runtime::TokioRuntimeProvider;
+use hickory_resolver::net::{DnsError, NetError};
+use hickory_resolver::proto::dnssec::Proof;
+use hickory_resolver::proto::rr::{Name, RData, Record};
 use hickory_resolver::{Resolver, TokioResolver};
 
 use crate::error::{IdentityError, Result};
@@ -160,8 +163,7 @@ impl HickoryDualResolver {
             // Single-resolver upstream wired over both UDP and TCP
             // so DNSSEC-signed responses (which can exceed the
             // 512-byte UDP limit before EDNS0) still resolve cleanly.
-            let group = NameServerConfigGroup::from_ips_clear(&[*ip], 53, true);
-            let cfg = ResolverConfig::from_parts(None, vec![], group);
+            let cfg = ResolverConfig::from_name_servers(vec![NameServerConfig::udp_and_tcp(*ip)]);
 
             let mut opts = ResolverOpts::default();
             // EDNS0 is required for DNSSEC payloads to exceed
@@ -170,9 +172,12 @@ impl HickoryDualResolver {
             opts.edns0 = true;
             opts.validate = true;
 
-            let resolver = Resolver::builder_with_config(cfg, TokioConnectionProvider::default())
+            let resolver = Resolver::builder_with_config(cfg, TokioRuntimeProvider::default())
                 .with_options(opts)
-                .build();
+                .build()
+                .map_err(|err| IdentityError::MalformedDnsConfig {
+                    reason: format!("resolver {ip} could not be built: {err}"),
+                })?;
             resolvers.push((*ip, resolver));
         }
 
@@ -199,7 +204,13 @@ impl DnsResolverPort for HickoryDualResolver {
         // The challenge name is `_zagrosi-verify.<domain>`. We
         // build it once and pass to every resolver so a typo in
         // the prefix does not divide the lookups.
-        let qname = format!("{VERIFY_TXT_PREFIX}{domain}");
+        let Ok(mut qname) = Name::from_utf8(format!("{VERIFY_TXT_PREFIX}{domain}")) else {
+            return Ok(VerifyOutcome::Failed {
+                reason: VerifyFailure::ServFail,
+                resolver_path: self.resolver_path.clone(),
+            });
+        };
+        qname.set_fqdn(true);
 
         // Run every resolver concurrently. Any timeout / NX /
         // SERVFAIL is captured in the per-resolver result; we
@@ -229,20 +240,7 @@ impl DnsResolverPort for HickoryDualResolver {
             .map(|result| match result {
                 Err(_elapsed) => Err(VerifyFailure::Timeout),
                 Ok(Err(err)) => Err(classify_resolve_error(&err)),
-                Ok(Ok(lookup)) => {
-                    let mut matched = false;
-                    for record in lookup.iter() {
-                        let joined: String = record
-                            .iter()
-                            .filter_map(|s| std::str::from_utf8(s).ok())
-                            .collect();
-                        if joined == expected_token {
-                            matched = true;
-                            break;
-                        }
-                    }
-                    Ok(matched)
-                }
+                Ok(Ok(lookup)) => Ok(has_matching_txt(&qname, lookup.answers(), expected_token)),
             })
             .collect();
 
@@ -255,6 +253,43 @@ impl DnsResolverPort for HickoryDualResolver {
     fn resolver_path(&self) -> &str {
         &self.resolver_path
     }
+}
+
+/// Whether `answers` holds a TXT record equal to `expected_token` at
+/// `qname`, or where its CNAME chain ends.
+///
+/// hickory returns the whole answer section, validates each record set
+/// under its own name, and fails the lookup only for some bogus
+/// records. So a record counts only at the right name, and only when
+/// hickory proved it signed or proved its zone unsigned.
+fn has_matching_txt(qname: &Name, answers: &[Record], expected_token: &str) -> bool {
+    let settled: Vec<&Record> = answers
+        .iter()
+        .filter(|record| matches!(record.proof, Proof::Secure | Proof::Insecure))
+        .collect();
+
+    let mut owner = qname;
+    // Each pass follows one CNAME, so the record count bounds a loop.
+    for _ in &settled {
+        let target = settled.iter().find_map(|record| match &record.data {
+            RData::CNAME(target) if record.name == *owner => Some(&target.0),
+            _ => None,
+        });
+        let Some(target) = target else { break };
+        owner = target;
+    }
+
+    settled.iter().any(|record| match &record.data {
+        RData::TXT(txt) if record.name == *owner => {
+            let joined: String = txt
+                .txt_data
+                .iter()
+                .filter_map(|s| std::str::from_utf8(s).ok())
+                .collect();
+            joined == expected_token
+        }
+        _ => false,
+    })
 }
 
 /// Render the resolver-path attestation. Public so test helpers can
@@ -325,23 +360,31 @@ const fn failure_severity(reason: VerifyFailure) -> u8 {
     }
 }
 
-/// Map a `hickory_resolver::ResolveError` onto the stable failure
-/// taxonomy. The crate's error kinds shift between minor versions,
-/// so we prefer string matching over exhaustive enum coverage.
-fn classify_resolve_error(err: &hickory_resolver::ResolveError) -> VerifyFailure {
-    let rendered = format!("{err}").to_ascii_lowercase();
-    if rendered.contains("dnssec") || rendered.contains("bogus") || rendered.contains("rrsig") {
-        VerifyFailure::DnssecBogus
-    } else if rendered.contains("nxdomain") || rendered.contains("no records found") {
-        VerifyFailure::NxDomain
-    } else {
-        VerifyFailure::ServFail
+/// Map a hickory [`NetError`] onto the stable failure taxonomy. The
+/// error text includes the queried name, so match on the error itself.
+const fn classify_resolve_error(err: &NetError) -> VerifyFailure {
+    match err {
+        NetError::Dns(
+            DnsError::DnssecBogus
+            | DnsError::Nsec {
+                proof: Proof::Bogus,
+                ..
+            },
+        ) => VerifyFailure::DnssecBogus,
+        NetError::Dns(DnsError::NoRecordsFound(_) | DnsError::Nsec { .. }) => {
+            VerifyFailure::NxDomain
+        }
+        _ => VerifyFailure::ServFail,
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use hickory_resolver::net::NoRecords;
+    use hickory_resolver::proto::op::{Query, ResponseCode};
+    use hickory_resolver::proto::rr::RecordType;
+    use hickory_resolver::proto::rr::rdata::{CNAME, TXT};
     use static_assertions::{assert_impl_all, assert_obj_safe};
 
     assert_obj_safe!(DnsResolverPort);
@@ -472,6 +515,129 @@ mod tests {
             other @ VerifyOutcome::Verified { .. } => {
                 panic!("expected Timeout, got {other:?}")
             }
+        }
+    }
+
+    const CHALLENGE: &str = "_zagrosi-verify.acme.example.";
+
+    fn name(fqdn: &str) -> Name {
+        Name::from_utf8(fqdn).unwrap_or_else(|e| panic!("name parse: {e}"))
+    }
+
+    fn txt(owner: &str, parts: &[&str]) -> Record {
+        let data = TXT::try_new(parts.iter().map(|part| part.as_bytes().to_vec()))
+            .unwrap_or_else(|e| panic!("txt data: {e}"));
+        signed(owner, RData::TXT(data))
+    }
+
+    fn cname(owner: &str, target: &str) -> Record {
+        signed(owner, RData::CNAME(CNAME(name(target))))
+    }
+
+    fn signed(owner: &str, data: RData) -> Record {
+        let mut record = Record::from_rdata(name(owner), 60, data);
+        record.proof = Proof::Secure;
+        record
+    }
+
+    #[test]
+    fn txt_matches_at_the_queried_name_or_its_cname_target() {
+        let accepted = [
+            vec![txt(CHALLENGE, &["other"]), txt(CHALLENGE, &["vrf_", "1"])],
+            vec![txt("_Zagrosi-Verify.ACME.example.", &["vrf_1"])],
+            vec![
+                cname("b.dns.example.", "c.dns.example."),
+                cname(CHALLENGE, "b.dns.example."),
+                txt("c.dns.example.", &["vrf_1"]),
+            ],
+        ];
+        for answers in accepted {
+            assert!(
+                has_matching_txt(&name(CHALLENGE), &answers, "vrf_1"),
+                "{answers:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn txt_under_another_name_never_matches() {
+        let rejected = [
+            vec![
+                txt(CHALLENGE, &["other"]),
+                txt("x.attacker.example.", &["vrf_1"]),
+            ],
+            vec![
+                cname("x.attacker.example.", "y.attacker.example."),
+                txt("y.attacker.example.", &["vrf_1"]),
+            ],
+            vec![
+                cname(CHALLENGE, "b.dns.example."),
+                cname("b.dns.example.", CHALLENGE),
+                txt("x.attacker.example.", &["vrf_1"]),
+            ],
+            vec![],
+        ];
+        for answers in rejected {
+            assert!(
+                !has_matching_txt(&name(CHALLENGE), &answers, "vrf_1"),
+                "{answers:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn only_records_with_a_settled_dnssec_status_match() {
+        let direct = vec![txt(CHALLENGE, &["vrf_1"])];
+        let through_cname = vec![
+            cname(CHALLENGE, "b.dns.example."),
+            txt("b.dns.example.", &["vrf_1"]),
+        ];
+        for answers in [direct, through_cname] {
+            for index in 0..answers.len() {
+                for (proof, expected) in [
+                    (Proof::Secure, true),
+                    (Proof::Insecure, true),
+                    (Proof::Indeterminate, false),
+                    (Proof::Bogus, false),
+                ] {
+                    let mut answers = answers.clone();
+                    answers[index].proof = proof;
+                    assert_eq!(
+                        has_matching_txt(&name(CHALLENGE), &answers, "vrf_1"),
+                        expected,
+                        "record {index} is {proof}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn resolver_errors_map_to_the_documented_failure() {
+        let missing = |owner, code| {
+            DnsError::NoRecordsFound(NoRecords::new(
+                Query::query(name(owner), RecordType::TXT),
+                code,
+            ))
+        };
+        let cases = [
+            (DnsError::DnssecBogus.into(), VerifyFailure::DnssecBogus),
+            (
+                missing(CHALLENGE, ResponseCode::NXDomain).into(),
+                VerifyFailure::NxDomain,
+            ),
+            (
+                missing("_zagrosi-verify.dnssec-tools.org.", ResponseCode::NoError).into(),
+                VerifyFailure::NxDomain,
+            ),
+            (
+                DnsError::ResponseCode(ResponseCode::ServFail).into(),
+                VerifyFailure::ServFail,
+            ),
+            (NetError::NoConnections, VerifyFailure::ServFail),
+        ];
+        for (err, expected) in cases {
+            assert_eq!(classify_resolve_error(&err), expected, "{err}");
         }
     }
 

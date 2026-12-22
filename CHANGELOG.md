@@ -59,6 +59,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - ci: branch-protection payload now requires `rust / sso-integration`,
   `rust / signin-bench`, and `rust / fuzz-smoke`.
+- identity: domain verification reports `dnssec_bogus` when an answer
+  fails DNSSEC validation, and `nx_domain` for a missing record at a
+  domain whose own name contains "dnssec".
 
 ### Deferred
 
@@ -83,3 +86,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   resource lookup.
 - Persisted secrets use the identity secrets envelope rather than
   plaintext columns.
+- Domain verification rejects TXT records that fail DNSSEC validation;
+  `hickory-resolver` 0.25 returned them as a normal answer
+  (RUSTSEC-2026-0514).
+- Rust dependencies updated past every open RustSec advisory except
+  the two that `deny.toml` lists with reasons.
