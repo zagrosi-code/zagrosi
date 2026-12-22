@@ -12,27 +12,14 @@ ignore  = [
     # verification. Mitigation: the verifier path is verify-only against
     # IdP-published JWKS material — we never sign with `rsa` and the
     # private key never lives in this process. The Marvin attack
-    # recovers private keys; no key to recover here. No upstream fix
-    # available; tracked in `openidconnect`'s migration plan.
+    # recovers private keys; no key to recover here. `rsa` 0.10 has the
+    # fix, but `openidconnect` 4.1 still requires 0.9.
     { id = "RUSTSEC-2023-0071", reason = "verify-only path; no private key in this process" },
-    # RUSTSEC-2026-0118 / -0119: hickory-proto 0.25.x DNSSEC validation
-    # DoS — an NSEC3 closest-encloser proof on crafted cross-zone
-    # responses can enter an unbounded loop. Pulled transitively via
-    # `hickory-resolver` 0.25.2 by the multi-IdP domain-verify path
-    # (section-13). Mitigation: the verify path queries a fixed pair of
-    # independently operated, trusted DNSSEC-validating upstreams
-    # (default 1.1.1.1 + 9.9.9.9), every per-resolver query is wrapped
-    # in a `tokio::time::timeout` (`DnsConfig::verify_timeout_ms`), the
-    # path is verify-only TXT (no DNSSEC key material in process) and is
-    # admin-triggered (not an unauthenticated high-volume surface). The
-    # unbounded loop is bounded in practice by the per-resolver timeout.
-    # The clean fix is the hickory-resolver 0.26.x upgrade, which is a
-    # breaking API migration of `routing/dns.rs` (config module reorg,
-    # `name_server` now private, `ResolveError`/`Lookup::iter` changes)
-    # tracked as a dedicated follow-up rather than bundled into the
-    # email-outbox change.
-    { id = "RUSTSEC-2026-0118", reason = "trusted pinned resolvers + bounded timeout; verify-only; hickory 0.26 port tracked separately" },
-    { id = "RUSTSEC-2026-0119", reason = "trusted pinned resolvers + bounded timeout; verify-only; hickory 0.26 port tracked separately" },
+    # RUSTSEC-2026-0543: chrono is unmaintained. It has no known
+    # vulnerability and no fixed version. `openidconnect`, `oauth2` and
+    # `samael` return its types, so moving to `jiff` or `time` waits for
+    # them.
+    { id = "RUSTSEC-2026-0543", reason = "unmaintained, not vulnerable; openidconnect, oauth2 and samael return chrono types" },
 ]
 
 [licenses]
@@ -101,6 +88,3 @@ name = "native-tls"
 unknown-registry = "deny"
 unknown-git      = "deny"
 allow-registry   = ["https://github.com/rust-lang/crates.io-index"]
-# Unreleased upstream fix for samael 0.0.20's xmlsec 1.3.x binding
-# type mismatch on Ubuntu CI. Cargo.lock pins the exact commit.
-allow-git        = ["https://github.com/njaremko/samael.git"]
